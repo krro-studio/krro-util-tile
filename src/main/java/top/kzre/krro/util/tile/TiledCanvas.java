@@ -15,11 +15,9 @@ import java.util.function.Supplier;
 /**
  * 瓦片画布 —— 高性能 RGBA float 图像存储，支持负索引和动态扩展。
  * <p>
- * 内部数据为 RGBA 四通道 float，排列为 [r, g, b, a, r, g, b, a, ...]。
- * 此类是线程安全的，内部使用 ConcurrentHashMap 和 Tile 的同步方法。
- * 范围管理（min/max）使用 synchronized 保护。
+ * 画布级别的访问是线程安全的，如增删瓦片。
+ * 但瓦片数据的读写不是线程安全的。
  * <p>
- * 撤销/重做功能由上层（Clojure）实现，本类不提供任何历史记录。
  */
 public final class TiledCanvas implements Canvas, AutoCloseable {
 
@@ -29,6 +27,14 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
     @Deprecated
     public static long pack(int tx, int ty) {
         return ((long) tx << 32) | (ty & 0xFFFFFFFFL);
+    }
+
+    public static int tileMin(int tile, int tileSize){
+        return tile * tileSize;
+    }
+
+    public static int tileMax (int tile, int tileSize){
+        return (tile + 1) * tileSize - 1;
     }
 
     private static final LongObjectMap<Long> tileKeyMap = new LongObjectMap<>();
@@ -610,24 +616,26 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
             out[0] = out[1] = out[2] = out[3] = 0;
             return;
         }
-        out[0] = minTileX * tileSize;
-        out[1] = minTileY * tileSize;
-        out[2] = (maxTileX + 1) * tileSize - 1;
-        out[3] = (maxTileY + 1) * tileSize - 1;
+        out[0] = tileMin(minTileX, tileSize);
+        out[1] = tileMin(minTileY, tileSize);
+        out[2] = tileMax(maxTileX, tileSize);
+        out[3] = tileMax(maxTileY, tileSize);
     }
 
 
     @Override
-    public SequentialIterator createSequentialIterator(int x, int y, int w, int h,
-                                                       boolean writable,
-                                                       ScanOrder order) {
+    public SequentialIterator createSequentialIterator(
+            int x, int y, int w, int h,
+            boolean writable,
+            ScanOrder order) {
         if (w <= 0 || h <= 0) throw new IllegalArgumentException("w and h must be positive");
         return new SeqIteratorImpl(this, x, y, w, h, writable, order);
     }
 
     @Override
-    public SequentialIterator createSequentialIterator(int x, int y, int w, int h,
-                                                       boolean writable) {
+    public SequentialIterator createSequentialIterator(
+            int x, int y, int w, int h,
+            boolean writable) {
         return createSequentialIterator(x, y, w, h, writable, ScanOrder.ROW_MAJOR);
     }
 
@@ -647,6 +655,7 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         return holder.getPool(len).acquire();
     }
 
+    @Deprecated
     private void fillTileWithDefault(float[] tile) {
         int len = tile.length;
         for (int i = 0; i < len; i += channels) {
@@ -657,6 +666,7 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         }
     }
 
+    @Deprecated
     private void fillTileWithColor(float[] tile, float[] color) {
         int len = tile.length;
         for (int i = 0; i < len; i += channels) {
