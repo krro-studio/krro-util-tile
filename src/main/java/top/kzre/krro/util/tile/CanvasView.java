@@ -76,28 +76,41 @@ final class CanvasView implements Canvas {
         for (int ty = minTy; ty <= getMaxTileY(); ty++) {
             for (int tx = minTx; tx <= getMaxTileX(); tx++) {
                 if (canvas.getTile(tx, ty) != null) {
-                    keys.add(TiledCanvas.pack(tx, ty));
+                    keys.add(TiledCanvas.t(tx, ty));
                 }
             }
         }
         return keys;
     }
-    @Override
-    public void forEachTile(TileVisitor visitor) {
-        for (int ty = minTy; ty <= getMaxTileY(); ty++) {
-            for (int tx = minTx; tx <= getMaxTileX(); tx++) {
-                Tile tile = canvas.getTile(tx, ty);
-                if (tile != null) {
-                    float[] data = tile.getPixelsSnapshot();
-                    visitor.visit(tx, ty, data);
-                }
-            }
-        }
-    }
 
     @Override
     public Tile ensureTile(int tx, int ty) {
         return canvas.ensureTile(tx, ty);
+    }
+
+    @Override
+    public void deleteTiles(Iterable<Long> keys) {
+        Iterator<Long> iterator = keys.iterator();
+        List<Long> toRemove = tilesInBounds(iterator);
+        canvas.deleteTiles(toRemove);
+    }
+
+    private List<Long> tilesInBounds(Iterator<Long> iterator) {
+        int maxTx = getMaxTileX();
+        int maxTy = getMaxTileY();
+        List<Long> toRemove = new ArrayList<>();
+        while (iterator.hasNext()) {
+            Long key = iterator.next();
+            int tx = TiledCanvas.unpackTx(key);
+            int ty = TiledCanvas.unpackTy(key);
+            if (canvas.getTile(tx, ty) == null ||
+                    tx < minTx || tx > maxTx ||
+                    ty < minTy || ty > maxTy) {
+                continue;
+            }
+            toRemove.add(key);
+        }
+        return toRemove;
     }
 
     @Override
@@ -126,11 +139,7 @@ final class CanvasView implements Canvas {
         canvas.getPixel(worldX, worldY, out);
     }
 
-    @Deprecated
-    @Override
-    public void setPixel(int worldX, int worldY, float r, float g, float b, float a) {
-        setPixel(worldX, worldY, new float[]{r, g, b, a});
-    }
+
 
     // 通用数组版像素写入（带视图裁剪）
     @Override
@@ -144,84 +153,22 @@ final class CanvasView implements Canvas {
         canvas.setPixel(worldX, worldY, pixel);
     }
 
-    @Override
-    public void readBytes(float[] dest, int destOffset, int worldX, int worldY,
-                          int w, int h, int destRowStride) {
-        int tileSize = getTileSize();
-        int viewMinX = minTx * tileSize;
-        int viewMinY = minTy * tileSize;
-        int viewMaxX = (getMaxTileX() + 1) * tileSize;
-        int viewMaxY = (getMaxTileY() + 1) * tileSize;
 
-        int x0 = Math.max(worldX, viewMinX);
-        int y0 = Math.max(worldY, viewMinY);
-        int x1 = Math.min(worldX + w, viewMaxX);
-        int y1 = Math.min(worldY + h, viewMaxY);
-        if (x0 >= x1 || y0 >= y1) return;
 
-        int offsetX = x0 - worldX;
-        int offsetY = y0 - worldY;
-        int stride = (destRowStride <= 0) ? w : destRowStride;
-        int adjustedOffset = destOffset + (offsetY * stride + offsetX) * getChannels();
-
-        canvas.readBytes(dest, adjustedOffset, x0, y0, x1 - x0, y1 - y0, stride);
-    }
-
-    @Override
-    public void writeBytes(float[] src, int srcOffset, int worldX, int worldY,
-                           int w, int h, int srcRowStride) {
-        int tileSize = getTileSize();
-        int viewMinX = minTx * tileSize;
-        int viewMinY = minTy * tileSize;
-        int viewMaxX = (getMaxTileX() + 1) * tileSize;
-        int viewMaxY = (getMaxTileY() + 1) * tileSize;
-
-        int x0 = Math.max(worldX, viewMinX);
-        int y0 = Math.max(worldY, viewMinY);
-        int x1 = Math.min(worldX + w, viewMaxX);
-        int y1 = Math.min(worldY + h, viewMaxY);
-        if (x0 >= x1 || y0 >= y1) return;
-
-        int offsetX = x0 - worldX;
-        int offsetY = y0 - worldY;
-        int stride = (srcRowStride <= 0) ? w : srcRowStride;
-        int adjustedOffset = srcOffset + (offsetY * stride + offsetX) * getChannels();
-
-        canvas.writeBytes(src, adjustedOffset, x0, y0, x1 - x0, y1 - y0, stride);
-    }
-
-    @Override
-    public void fillRect(int worldX, int worldY, int w, int h, float[] color) {
-        int tileSize = getTileSize();
-        int viewMinX = minTx * tileSize;
-        int viewMinY = minTy * tileSize;
-        int viewMaxX = (getMaxTileX() + 1) * tileSize;
-        int viewMaxY = (getMaxTileY() + 1) * tileSize;
-
-        int x0 = Math.max(worldX, viewMinX);
-        int y0 = Math.max(worldY, viewMinY);
-        int x1 = Math.min(worldX + w, viewMaxX);
-        int y1 = Math.min(worldY + h, viewMaxY);
-        if (x0 >= x1 || y0 >= y1) return;
-
-        canvas.fillRect(x0, y0, x1 - x0, y1 - y0, color);
-    }
 
     @Override
     public void clear() {
-        canvas.fillRect(minTx * getTileSize(), minTy * getTileSize(),
-                tileW * getTileSize(), tileH * getTileSize(),
-                canvas.getDefaultPixel());
+        Set<Long> tiles = getTiles();
     }
 
     @Override
     public void getBounds(int[] out) {
         if (out == null || out.length < 4)
             throw new IllegalArgumentException("out array must have length >= 4");
-        out[0] = minTx * getTileSize();
-        out[1] = minTy * getTileSize();
-        out[2] = (getMaxTileX() + 1) * getTileSize() - 1;
-        out[3] = (getMaxTileY() + 1) * getTileSize() - 1;
+        out[0] = TiledCanvas.tileMin(minTx, getTileSize());
+        out[1] = TiledCanvas.tileMin(minTy, getTileSize());
+        out[2] = TiledCanvas.tileMax(getMaxTileX(), getTileSize());
+        out[3] = TiledCanvas.tileMax(getMaxTileY(), getTileSize());
     }
 
     @Override
@@ -256,90 +203,7 @@ final class CanvasView implements Canvas {
         return new ViewRandomAccessIterator(writable);
     }
 
-    @Override
-    public void readTiles(Consumer<Map<Long, float[]>> consumer) {
-        Map<Long, float[]> snapshot = new HashMap<>();
-        for (int ty = minTy; ty <= getMaxTileY(); ty++) {
-            for (int tx = minTx; tx <= getMaxTileX(); tx++) {
-                Tile tile = canvas.getTile(tx, ty);
-                if (tile != null) {
-                    snapshot.put(TiledCanvas.pack(tx, ty), tile.getPixelsSnapshot());
-                }
-            }
-        }
-        consumer.accept(Collections.unmodifiableMap(snapshot));
-    }
 
-    @Override
-    public void writeTiles(Map<Long, float[]> newTiles) {
-        // 过滤出视图范围内的瓦片键，其余忽略
-        Map<Long, float[]> filtered = new HashMap<>();
-        for (Map.Entry<Long, float[]> entry : newTiles.entrySet()) {
-            long key = entry.getKey();
-            int tx = TiledCanvas.unpackTx(key);
-            int ty = TiledCanvas.unpackTy(key);
-            if (tx >= minTx && tx <= getMaxTileX() && ty >= minTy && ty <= getMaxTileY()) {
-                filtered.put(key, entry.getValue());
-            }
-        }
-        if (!filtered.isEmpty()) {
-            canvas.writeTiles(filtered);   // 委托给底层画布（TiledCanvas）
-        }
-    }
-
-    @Override
-    public Canvas subCanvas(int x, int y, int w, int h) {
-        int tileSize = getTileSize();
-        int viewMinX = minTx * tileSize;
-        int viewMinY = minTy * tileSize;
-        int viewMaxX = (getMaxTileX() + 1) * tileSize - 1;
-        int viewMaxY = (getMaxTileY() + 1) * tileSize - 1;
-
-        // 裁剪到当前视图范围内
-        int x0 = Math.max(x, viewMinX);
-        int y0 = Math.max(y, viewMinY);
-        int x1 = Math.min(x + w - 1, viewMaxX);
-        int y1 = Math.min(y + h - 1, viewMaxY);
-        if (x0 > x1 || y0 > y1) {
-            // 调用者保证区域重叠，否则抛出异常。
-            throw new IllegalArgumentException("Requested sub-region is outside the view");
-        }
-
-        int minTxNew = TiledCanvas.tile(x0, tileSize);
-        int minTyNew = TiledCanvas.tile(y0, tileSize);
-        int maxTxNew = TiledCanvas.tile(x1, tileSize);
-        int maxTyNew = TiledCanvas.tile(y1, tileSize);
-        int tileWNew = maxTxNew - minTxNew + 1;
-        int tileHNew = maxTyNew - minTyNew + 1;
-
-        return new CanvasView(canvas, minTxNew, minTyNew, tileWNew, tileHNew);
-    }
-
-    @Override
-    public List<Canvas> split(int tileSpan) {
-        if (tileSpan <= 0) throw new IllegalArgumentException("tileSpan must be positive");
-        List<Canvas> tiles = new ArrayList<>();
-        int ts = getTileSize();
-        int minTx = getMinTileX();
-        int maxTx = getMaxTileX();
-        int minTy = getMinTileY();
-        int maxTy = getMaxTileY();
-        if (minTx > maxTx || minTy > maxTy) return tiles;
-
-        for (int ty = minTy; ty <= maxTy; ty += tileSpan) {
-            int curH = Math.min(tileSpan, maxTy - ty + 1);
-            for (int tx = minTx; tx <= maxTx; tx += tileSpan) {
-                int curW = Math.min(tileSpan, maxTx - tx + 1);
-                tiles.add(subCanvas(tx * ts, ty * ts, curW * ts, curH * ts));
-            }
-        }
-        return tiles;
-    }
-
-    @Override
-    public List<Canvas> split() {
-        return split(1);
-    }
 
     // ───────── 视图感知的随机访问迭代器 ─────────
     private class ViewRandomAccessIterator implements RandomAccessIterator {

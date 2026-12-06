@@ -8,7 +8,6 @@ import top.kzre.krro.util.pool.PoolManagers;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -70,7 +69,11 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         int localX = local(worldY, tileSize);
         int localY = local(worldX, tileSize);
 
-        return (localY * tileSize + localX)  * channels;
+        return offset(localX, localY, tileSize, channels);
+    }
+
+    public static int offset(int localX, int localY, int tileSize, int channels) {
+        return (localY * tileSize + localX) * channels;
     }
 
     @Deprecated
@@ -108,6 +111,8 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
     // 特殊暴露，外部不该直接修改
     @Getter
     private final float[] defaultPixel;
+    private final int lengthPerTile;
+    private final int pixelPerTile;
     // ---------- 范围查询 ----------
     @Getter
     private volatile int minTileX;
@@ -168,16 +173,11 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         this.maxTileX     = Integer.MIN_VALUE;
         this.minTileY     = Integer.MAX_VALUE;
         this.maxTileY     = Integer.MIN_VALUE;
+        pixelPerTile = tileSize * tileSize;
+        lengthPerTile = pixelPerTile * channels;
     }
 
-    /**
-     * 获取指定瓦片的句柄。返回的 Tile 对象仅用于读取像素数据（通过 {@link Tile#getPixelsSnapshot()}），
-     * 不应直接修改其内部数组。如果需要写入，请使用 {@link #setPixel}、{@link #writeBytes}、{@link #fillRect} 等公开 API。
-     *
-     * @param tx 瓦片 X 索引（支持负数）
-     * @param ty 瓦片 Y 索引（支持负数）
-     * @return 瓦片句柄，若瓦片不存在则返回 null
-     */
+
     @Override
     public Tile getTile(int tx, int ty) {
         return tiles.get(pack(tx, ty));
@@ -202,33 +202,14 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         return this;
     }
 
-    /**
-     * 遍历所有存在的瓦片，对每个瓦片调用回调函数。
-     * 回调函数接收三个参数：瓦片索引 tx、ty 以及只读的像素数据数组。
-     * <p>
-     * 注意：像素数据数组是内部数组的直接引用，仅用于读取，不应修改。
-     * 若需要写入，请使用其他公开 API。
-     *
-     * @param visitor 回调函数，接受 (tx, ty, data)
-     */
-    @Deprecated
-    @Override
-    public void forEachTile(TileVisitor visitor) {
-        for (Map.Entry<Long, Tile> entry : tiles.entrySet()) {
-            long key = entry.getKey();
-            int tx = unpackTx(key);
-            int ty = unpackTy(key);
-            float[] data = entry.getValue().getPixelsSnapshot();
-            visitor.visit(tx, ty, data);
-        }
-    }
+
 
     // ---------- 包内可见的瓦片访问 ----------
     @Override
     public Tile ensureTile(int tx, int ty) {
         checkWritable();
 
-        long key = pack(tx, ty);
+        Long key = t(tx, ty);
         Tile tile = tiles.get(key);
 
         // 快速路径
@@ -237,7 +218,7 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         }
 
         float[] raw = allocateTile();
-        fillTileWithDefault(raw);
+        fillDefaultPixel(raw);
         HeapTileData data = new HeapTileData(raw);
         Tile newTile = createTile(tx, ty, data);
         Tile existing = tiles.putIfAbsent(key, newTile);
@@ -285,6 +266,7 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         }
     }
 
+    @Override
     public void deleteTiles(Iterable<Long> keys){
         checkWritable();
 
@@ -300,8 +282,7 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
     }
 
     public void replaceTile(int tx, int ty, ByteBuffer buffer) {
-        int size = channels * tileSize * tileSize;
-        DirectTileData directTileData = new DirectTileData(buffer, size);
+        DirectTileData directTileData = new DirectTileData(buffer, lengthPerTile);
         replaceTileOwned(tx, ty, directTileData);
     }
 
@@ -384,13 +365,6 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
 
 
 
-    @Deprecated
-    @Override
-    public void setPixel(int worldX, int worldY, float r, float g, float b, float a) {
-        checkWritable();
-
-        setPixel(worldX, worldY, new float[]{r, g, b, a});
-    }
 
     @Override
     public void setPixel(int x, int y, float[] pixel) {
@@ -405,159 +379,6 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         tile.setPixel(lx, ly, pixel, tileSize, channels);   // tile.setPixel 也需支持数组
     }
 
-    // ---------- 批量读写 ----------
-    @Deprecated
-    @Override
-    public void readBytes(float[] dest, int destOffset, int x, int y, int w, int h, int destRowStride) {
-        if (dest == null) throw new IllegalArgumentException("dest cannot be null");
-        if (w <= 0 || h <= 0) return;
-        if (destRowStride <= 0) destRowStride = w;
-
-        for (int row = 0; row < h; ) {
-            int ty = tile(y + row, tileSize);
-            int rowsInTile = Math.min(tileSize - local(y + row, tileSize), h - row);
-
-            for (int col = 0; col < w; ) {
-                int tx = tile(x + col, tileSize);
-                Tile tile = getTile(tx, ty);
-                if (tile == null) {
-                    int destRowBase = destOffset + row * destRowStride + col;
-                    for (int r = 0; r < rowsInTile; r++) {
-                        int rowStart = (destRowBase + r * destRowStride) * channels;
-                        for (int c = 0; c < w - col; c++) {
-                            int idx = rowStart + c * channels;
-                            dest[idx] = defaultPixel[0];
-                            dest[idx+1] = defaultPixel[1];
-                            dest[idx+2] = defaultPixel[2];
-                            dest[idx+3] = defaultPixel[3];
-                        }
-                    }
-                } else {
-                    float[] tileData = tile.getPixelsSnapshot();
-                    int localX0 = local(x + col, tileSize);
-                    int localY0 = local(y + row, tileSize);
-                    int tileRowStride = tileSize * channels;
-                    int srcOffset = (localY0 * tileSize + localX0) * channels;
-                    int copyCols = Math.min(tileSize - localX0, w - col);
-                    int bytesPerRow = copyCols * channels;
-
-                    for (int r = 0; r < rowsInTile; r++) {
-                        int destRowStart = destOffset + (row + r) * destRowStride + col;
-                        System.arraycopy(tileData, srcOffset + r * tileRowStride,
-                                dest, destRowStart * channels, bytesPerRow);
-                    }
-                }
-                col += Math.min(tileSize - local(x + col, tileSize), w - col);
-            }
-            row += rowsInTile;
-        }
-    }
-
-    @Deprecated
-    @Override
-    public void writeBytes(float[] src, int srcOffset, int x, int y, int w, int h, int srcRowStride) {
-        checkWritable();
-
-        if (src == null) throw new IllegalArgumentException("src cannot be null");
-        if (w <= 0 || h <= 0) return;
-        if (srcRowStride <= 0) srcRowStride = w;
-
-        for (int row = 0; row < h; ) {
-            int ty = tile(y + row, tileSize);
-            int rowsInTile = Math.min(tileSize - local(y + row, tileSize), h - row);
-
-            for (int col = 0; col < w; ) {
-                int tx = tile(x + col, tileSize);
-                Tile tile = ensureTile(tx, ty);
-                float[] tileData = tile.getPixelsForWrite();
-                int localX0 = local(x + col, tileSize);
-                int localY0 = local(y + row, tileSize);
-                int tileRowStride = tileSize * channels;
-                int dstOffset = (localY0 * tileSize + localX0) * channels;
-                int copyCols = Math.min(tileSize - localX0, w - col);
-                int bytesPerRow = copyCols * channels;
-
-                for (int r = 0; r < rowsInTile; r++) {
-                    int srcRowStart = srcOffset + (row + r) * srcRowStride + col;
-                    System.arraycopy(src, srcRowStart * channels,
-                            tileData, dstOffset + r * tileRowStride, bytesPerRow);
-                }
-                col += copyCols;
-            }
-            row += rowsInTile;
-        }
-    }
-
-    @Deprecated
-    @Override
-    public void fillRect(int x, int y, int w, int h, float[] color) {
-        checkWritable();
-
-        if (color == null || color.length < channels)
-            throw new IllegalArgumentException("color must be a float[4]");
-        if (w <= 0 || h <= 0) return;
-
-        // 判断填充颜色是否与默认像素完全相同
-        boolean colorEqualsDefault = (color[0] == defaultPixel[0] && color[1] == defaultPixel[1] &&
-                color[2] == defaultPixel[2] && color[3] == defaultPixel[3]);
-
-        for (int row = 0; row < h; ) {
-            int ty = tile(y + row, tileSize);
-            int rowsInTile = Math.min(tileSize - local(y + row, tileSize), h - row);
-
-            for (int col = 0; col < w; ) {
-                int tx = tile(x + col, tileSize);
-                int localX0 = local(x + col, tileSize);
-                int localY0 = local(y + row, tileSize);
-
-                // 如果填充区域完整覆盖一个瓦片
-                if (localX0 == 0 && localY0 == 0 && rowsInTile == tileSize &&
-                        (col + tileSize <= w) && (row + tileSize <= h)) {
-
-                    if (colorEqualsDefault) {
-                        // 颜色等于默认像素：直接删除瓦片即可（相当于用默认填充）
-                        deleteTile(tx, ty);
-                    } else {
-                        // 替换整个瓦片为填充颜色
-                        deleteTile(tx, ty);
-                        float[] raw = allocateTile();
-                        fillTileWithColor(raw, color);
-                        HeapTileData data = new HeapTileData(raw);
-                        Tile newTile = createTile(tx, ty, data);
-                        Tile existing = tiles.putIfAbsent(pack(tx, ty), newTile);
-                        if (existing != null) {
-                            data.release();
-                        } else {
-                            synchronized (lock) {
-                                updateExtent(tx, ty);
-                            }
-                        }
-                    }
-                    col += tileSize;
-                } else {
-                    // 部分覆盖：获取可写瓦片，逐像素填充
-                    Tile tile = ensureTile(tx, ty);
-                    float[] tileData = tile.getPixelsForWrite();
-                    int copyCols = Math.min(tileSize - localX0, w - col);
-                    int tileRowStride = tileSize * channels;
-                    int dstOffset = (localY0 * tileSize + localX0) * channels;
-
-                    for (int r = 0; r < rowsInTile; r++) {
-                        int rowStart = dstOffset + r * tileRowStride;
-                        for (int c = 0; c < copyCols; c++) {
-                            int idx = rowStart + c * channels;
-                            tileData[idx] = color[0];
-                            tileData[idx+1] = color[1];
-                            tileData[idx+2] = color[2];
-                            tileData[idx+3] = color[3];
-                        }
-                    }
-                    col += copyCols;
-                }
-            }
-            row += rowsInTile;
-        }
-    }
 
     /**
      * 安全清空，如果是只读画布就不清空了。
@@ -651,29 +472,14 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
 
     // ---------- 内部辅助 ----------
     private float[] allocateTile() {
-        int len = tileSize * tileSize * channels;
-        return holder.getPool(len).acquire();
+        return holder.getPool(lengthPerTile).acquire();
     }
 
-    @Deprecated
-    private void fillTileWithDefault(float[] tile) {
+    private void fillDefaultPixel(float[] tile) {
         int len = tile.length;
         for (int i = 0; i < len; i += channels) {
-            tile[i] = defaultPixel[0];
-            tile[i+1] = defaultPixel[1];
-            tile[i+2] = defaultPixel[2];
-            tile[i+3] = defaultPixel[3];
-        }
-    }
+            System.arraycopy(defaultPixel, 0, tile, i, defaultPixel.length);
 
-    @Deprecated
-    private void fillTileWithColor(float[] tile, float[] color) {
-        int len = tile.length;
-        for (int i = 0; i < len; i += channels) {
-            tile[i] = color[0];
-            tile[i+1] = color[1];
-            tile[i+2] = color[2];
-            tile[i+3] = color[3];
         }
     }
 
@@ -708,35 +514,7 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         maxTileY = maxY;
     }
 
-    /**
-     * 以只读方式遍历当前所有瓦片，将打包键和像素数组的映射传递给 consumer。
-     * <p>
-     * 像素数组是内部数据的直接引用，<b>仅在此回调期间有效</b>，调用者严禁：
-     * <ul>
-     *   <li>修改返回的 float[] 内容</li>
-     *   <li>将数组或 Map 的引用保存到回调外部</li>
-     * </ul>
-     * 此设计避免了内存拷贝，同时通过引用计数和 COW 保证了读取期间数据不会被并发写入破坏。
-     *
-     * @param consumer 接收瓦片映射的回调，键为 pack(tx, ty)，值为瓦片像素数组（只读）
-     */
-    @Deprecated
-    @Override
-    public void readTiles(Consumer<Map<Long, float[]>> consumer) {
-        Map<Long, float[]> snapshot = new HashMap<>();
-        for (Map.Entry<Long, Tile> entry : tiles.entrySet()) {
-            snapshot.put(entry.getKey(), entry.getValue().getPixelsSnapshot());
-        }
-        consumer.accept(Collections.unmodifiableMap(snapshot));
-    }
 
-    @Deprecated
-    @Override
-    public void writeTiles(Map<Long, float[]> newTiles) {
-        checkWritable();
-
-        mergeTiles(newTiles);   // 复用已有的零拷贝合并方法
-    }
 
     /**
      * 合并瓦片数据（零拷贝）。
@@ -887,46 +665,8 @@ public final class TiledCanvas implements Canvas, AutoCloseable {
         return merged;
     }
 
-    @Deprecated
-    @Override
-    public Canvas subCanvas(int x, int y, int w, int h) {
-        // 将像素矩形转换为瓦片矩形（对齐瓦片边界）
-        int minTx = tile(x, tileSize);
-        int minTy = tile(y, tileSize);
-        int maxTx = tile(x + w - 1, tileSize);
-        int maxTy = tile(y + h - 1, tileSize);
-        int tileW = maxTx - minTx + 1;
-        int tileH = maxTy - minTy + 1;
-        return new CanvasView(this, minTx, minTy, tileW, tileH);
-    }
 
-    @Deprecated
-    @Override
-    public List<Canvas> split(int tileSpan) {
-        if (tileSpan <= 0) throw new IllegalArgumentException("tileSpan must be positive");
-        List<Canvas> tiles = new ArrayList<>();
-        int ts = this.tileSize;          // 直接字段
-        int minTx = this.minTileX;       // volatile，但仅读一次
-        int maxTx = this.maxTileX;
-        int minTy = this.minTileY;
-        int maxTy = this.maxTileY;
-        if (minTx > maxTx || minTy > maxTy) return tiles;
 
-        for (int ty = minTy; ty <= maxTy; ty += tileSpan) {
-            int curH = Math.min(tileSpan, maxTy - ty + 1);
-            for (int tx = minTx; tx <= maxTx; tx += tileSpan) {
-                int curW = Math.min(tileSpan, maxTx - tx + 1);
-                tiles.add(subCanvas(tx * ts, ty * ts, curW * ts, curH * ts));
-            }
-        }
-        return tiles;
-    }
-
-    @Deprecated
-    @Override
-    public List<Canvas> split() {
-        return split(1);
-    }
 
     private void checkWritable() {
         if (closed) {
